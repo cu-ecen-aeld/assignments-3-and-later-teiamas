@@ -37,7 +37,7 @@ volatile sig_atomic_t stop = 0; /* Signal handler's request for the main loop to
 pthread_mutex_t file_mutex = PTHREAD_MUTEX_INITIALIZER; /* Serializes data file writes. */
 pthread_mutex_t thread_mutex = PTHREAD_MUTEX_INITIALIZER; /* Protects client state. */
 pthread_mutex_t timer_mutex = PTHREAD_MUTEX_INITIALIZER; /* Protects timer_stopping. */
-pthread_cond_t timer_cond = PTHREAD_COND_INITIALIZER; /* Wakes the timer on shutdown. */
+pthread_cond_t timer_cond; /* Monotonic-clock condition variable for timer shutdown. */
 static int timer_stopping = 0; /* Requests that the timer thread exit. */
 
 /*
@@ -338,19 +338,37 @@ static void stop_client_threads(void) {
  * arg: unused thread argument.
  * Returns NULL when shutdown is requested or the timer encounters an error.
  *
- * Write an initial timestamp and then one every ten seconds. Timestamp records
- * use the same file mutex as client messages. The timed condition wait allows
- * shutdown to wake the timer immediately instead of waiting for the interval.
+ * Wait ten seconds before the first timestamp and between subsequent deadlines.
+ * A monotonic clock controls the wait, while time() supplies wall-clock time for
+ * the record. The process uses the initial C locale, so abbreviated weekday
+ * and month names are the English names required by RFC 2822.
+ * Timestamp records use the same file mutex as client messages.
  */
 void* timer_thread(void* arg) {
     struct timespec next_wakeup; /* Absolute deadline for the next timestamp. */
-    if (clock_gettime(CLOCK_REALTIME, &next_wakeup) == -1) {
+    if (clock_gettime(CLOCK_MONOTONIC, &next_wakeup) == -1) {
         syslog(LOG_ERR, "Failed to get timer time: %s", strerror(errno));
         return NULL;
     }
 
     for (;;) {
         next_wakeup.tv_sec += 10;
+
+        /* Recheck the stop predicate after wakeups, including spurious ones. */
+        pthread_mutex_lock(&timer_mutex);
+        int rc = 0; /* Result of the condition-variable wait. */
+        while (!timer_stopping && rc == 0) {
+            rc = pthread_cond_timedwait(&timer_cond, &timer_mutex, &next_wakeup);
+        }
+        int stopping = timer_stopping; /* Stop predicate copied while holding timer_mutex. */
+        pthread_mutex_unlock(&timer_mutex);
+        if (rc != 0 && rc != ETIMEDOUT) {
+            syslog(LOG_ERR, "Failed to wait for timer: %s", strerror(rc));
+            return NULL;
+        }
+        if (stopping) {
+            break;
+        }
 
         time_t now = time(NULL); /* Current calendar time for this record. */
         struct tm time_info; /* Local-time components used to format the record. */
@@ -374,21 +392,6 @@ void* timer_thread(void* arg) {
         }
         pthread_mutex_unlock(&file_mutex);
 
-        /* Recheck the stop predicate after wakeups, including spurious ones. */
-        pthread_mutex_lock(&timer_mutex);
-        int rc = 0; /* Result of the condition-variable wait. */
-        while (!timer_stopping && rc == 0) {
-            rc = pthread_cond_timedwait(&timer_cond, &timer_mutex, &next_wakeup);
-        }
-        int stopping = timer_stopping; /* Stop predicate copied while holding timer_mutex. */
-        pthread_mutex_unlock(&timer_mutex);
-        if (rc != 0 && rc != ETIMEDOUT) {
-            syslog(LOG_ERR, "Failed to wait for timer: %s", strerror(rc));
-            return NULL;
-        }
-        if (stopping) {
-            break;
-        }
     }
     return NULL;
 }
@@ -585,10 +588,34 @@ int main(int argc, char *argv[]) {
     sigdelset(&wait_mask, SIGINT);
     sigdelset(&wait_mask, SIGTERM);
 
+    pthread_condattr_t timer_attr; /* Clock configuration for the timer condition. */
+    rc = pthread_condattr_init(&timer_attr);
+    if (rc != 0) {
+        syslog(LOG_ERR, "Failed to initialize timer attributes: %s", strerror(rc));
+        close(server_fd);
+        close(lock_fd);
+        return -1;
+    }
+    rc = pthread_condattr_setclock(&timer_attr, CLOCK_MONOTONIC);
+    if (rc == 0) {
+        rc = pthread_cond_init(&timer_cond, &timer_attr);
+    }
+    int attr_rc = pthread_condattr_destroy(&timer_attr); /* Attribute cleanup result. */
+    if (attr_rc != 0) {
+        syslog(LOG_ERR, "Failed to destroy timer attributes: %s", strerror(attr_rc));
+    }
+    if (rc != 0) {
+        syslog(LOG_ERR, "Failed to initialize timer condition: %s", strerror(rc));
+        close(server_fd);
+        close(lock_fd);
+        return -1;
+    }
+
     pthread_t timer_tid; /* Joinable timestamp thread identifier. */
     rc = pthread_create(&timer_tid, NULL, timer_thread, NULL);
     if (rc != 0) {
         syslog(LOG_ERR, "Failed to create timer thread: %s", strerror(rc));
+        pthread_cond_destroy(&timer_cond);
         close(server_fd);
         close(lock_fd);
         return -1;
@@ -671,6 +698,12 @@ int main(int argc, char *argv[]) {
     if (rc != 0) {
         syslog(LOG_ERR, "Failed to join timer thread: %s", strerror(rc));
         exit_status = EXIT_FAILURE;
+    } else {
+        rc = pthread_cond_destroy(&timer_cond);
+        if (rc != 0) {
+            syslog(LOG_ERR, "Failed to destroy timer condition: %s", strerror(rc));
+            exit_status = EXIT_FAILURE;
+        }
     }
     if (unlink(FILE_PATH) == -1) {
         syslog(LOG_ERR, "Failed to delete file: %s", strerror(errno));

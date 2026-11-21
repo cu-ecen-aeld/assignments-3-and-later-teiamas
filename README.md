@@ -27,8 +27,9 @@ As a part of the assignment instructions, you will setup your assignment repo to
 
 Note that the unit tests will fail on this repository, since assignments are not yet implemented.  That's your job :) 
 
-To test the server's concurrent connections and signal shutdown on Linux, run
-`make -C server test`. This test requires GCC and Perl and uses a temporary
-port and data files.
+To test the server's timestamp timing, concurrent connections and signal
+shutdown on Linux, run `make -C server test`. This test requires GCC and Perl
+and uses a temporary port and data files. The first timestamp is written after
+10 seconds, with subsequent timestamps scheduled every 10 seconds.
 The server stores client messages after their terminating newline; an incomplete
 message is discarded if its connection closes.

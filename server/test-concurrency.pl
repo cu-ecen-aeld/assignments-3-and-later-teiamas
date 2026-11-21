@@ -8,6 +8,7 @@ use IO::Socket::INET;
 use POSIX qw(WNOHANG);
 use Socket qw(SOL_SOCKET SO_LINGER SO_RCVBUF);
 use Time::HiRes qw(sleep time);
+use Time::Local qw(timegm);
 
 my $dir = tempdir('aesdsocket-test-XXXXXX', TMPDIR => 1, CLEANUP => 1);
 my $probe = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => 0,
@@ -60,6 +61,83 @@ sub read_until {
     }
     $data =~ $pattern or die "Timed out waiting for server response\n";
     return $data;
+}
+
+sub run_timer_test {
+    $child = fork();
+    defined $child or die "Cannot fork server: $!\n";
+    if ($child == 0) {
+        $ENV{TZ} = 'UTC';
+        $ENV{LC_ALL} = 'fr_FR.UTF-8';
+        exec "$dir/aesdsocket" or die "Cannot start server: $!\n";
+    }
+
+    my $client;
+    for (1..50) {
+        $client = connect_client();
+        last if $client;
+        if (waitpid($child, WNOHANG) == $child) {
+            $child = undef;
+            die "Server exited during startup\n";
+        }
+        sleep 0.1;
+    }
+    $client or die "Server did not start\n";
+    my $start = time;
+    print {$client} 'fragment-' or die "Cannot send message fragment: $!\n";
+
+    my @observed;
+    my @records;
+    my $deadline = $start + 25;
+    while (time < $deadline && @observed < 2) {
+        if (-e "$dir/data") {
+            open my $data_file, '<', "$dir/data" or die "Cannot read data file: $!\n";
+            my $data = <$data_file> // '';
+            close $data_file;
+            my @timestamps = ($data =~ /^(timestamp:[^\n]*\n)/mg);
+            while (@observed < @timestamps) {
+                push @observed, time;
+                push @records, $timestamps[@observed - 1];
+                if (@observed == 1) {
+                    print {$client} "complete\n" or die "Cannot finish message: $!\n";
+                    read_until($client, qr/fragment-complete\n/);
+                }
+            }
+        }
+        sleep 0.05 if @observed < 2;
+    }
+    @observed == 2 or die "Did not observe two timestamps\n";
+    $observed[0] - $start >= 8.5 && $observed[0] - $start < 14
+        or die "First timestamp was not written after ten seconds\n";
+    $observed[1] - $observed[0] >= 8.5 && $observed[1] - $observed[0] < 14
+        or die "Timestamps were not written ten seconds apart\n";
+
+    my %months = map { (qw(Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec))[$_] => $_ } 0..11;
+    for my $i (0..1) {
+        $records[$i] =~ /^timestamp:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}):(\d{2}):(\d{2}) \+0000\n\z/
+            or die "Invalid RFC 2822 timestamp: $records[$i]";
+        my $timestamp = timegm($6, $5, $4, $1, $months{$2}, $3);
+        abs($timestamp - $observed[$i]) < 3 or die "Timestamp does not match wall-clock time\n";
+    }
+    open my $data_file, '<', "$dir/data" or die "Cannot read data file: $!\n";
+    my $data = <$data_file> // '';
+    close $data_file;
+    $data =~ /^fragment-complete\n/m or die "Message was intermixed with a timestamp\n";
+
+    close $client;
+    kill 'TERM', $child or die "Cannot signal server: $!\n";
+    my $exit_deadline = time + 3;
+    while (time < $exit_deadline) {
+        if (waitpid($child, WNOHANG) == $child) {
+            my $status = $?;
+            $child = undef;
+            $status == 0 or die "Timer test server exited with status $status\n";
+            print "PASS: timestamp format, interval, and message isolation\n";
+            return;
+        }
+        sleep 0.05;
+    }
+    die "Timer test server did not exit\n";
 }
 
 sub run_test {
@@ -159,5 +237,6 @@ sub run_test {
     print "PASS: concurrent clients and SIG$signal shutdown\n";
 }
 
+run_timer_test();
 run_test('TERM');
 run_test('INT');

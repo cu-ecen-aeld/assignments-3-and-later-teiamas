@@ -20,15 +20,18 @@ $(OUTDIR):
 
 # Build the target binary
 $(OUTDIR)/$(TARGET): $(OBJ) | $(OUTDIR)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+	$(CC) $(CFLAGS) -pthread -o $@ $^ $(LDFLAGS)
 
 # Compile object files
 $(OUTDIR)/%.o: %.c | $(OUTDIR)
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) -pthread -c $< -o $@
 
 # Clean target to remove the binary and object files
 clean:
 	rm -rf $(OUTDIR)/$(TARGET) $(OBJ)
 
+test:
+	perl test-concurrency.pl
+
 # Declare phony targets
-.PHONY: all clean
+.PHONY: all clean test

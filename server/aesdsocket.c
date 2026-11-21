@@ -14,6 +14,9 @@
 #include <sys/queue.h>
 #include <time.h>
 #include <sys/file.h>
+#include <stdint.h>
+#include <sys/select.h>
+#include <sys/stat.h>
 
 #define PORT 9000
 #define PORT_STR "9000"
@@ -23,31 +26,173 @@
 #define LOCK_WAIT_TIME 15 // Maximum wait time in seconds
 #define LOCK_RETRY_INTERVAL 1 // Retry interval in seconds
 
-volatile sig_atomic_t stop = 0;
-pthread_mutex_t file_mutex = PTHREAD_MUTEX_INITIALIZER;
+/*
+ * The signal handler only sets stop; the main thread performs all shutdown work.
+ * file_mutex serializes complete client messages and timer records.
+ * thread_mutex protects each client's descriptor and completion flag, while the
+ * main thread alone owns and modifies the singly linked list of client threads.
+ * timer_mutex and timer_cond coordinate the timer thread's shutdown.
+ */
+volatile sig_atomic_t stop = 0; /* Signal handler's request for the main loop to stop. */
+pthread_mutex_t file_mutex = PTHREAD_MUTEX_INITIALIZER; /* Serializes data file writes. */
+pthread_mutex_t thread_mutex = PTHREAD_MUTEX_INITIALIZER; /* Protects client state. */
+pthread_mutex_t timer_mutex = PTHREAD_MUTEX_INITIALIZER; /* Protects timer_stopping. */
+pthread_cond_t timer_cond = PTHREAD_COND_INITIALIZER; /* Wakes the timer on shutdown. */
+static int timer_stopping = 0; /* Requests that the timer thread exit. */
 
-// Thread management structure
-typedef struct thread_info {
-    pthread_t thread_id;
-    int client_fd;
-    struct sockaddr *client_addr;
-    SLIST_ENTRY(thread_info) entries;
-} thread_info_t;
-
-SLIST_HEAD(thread_list, thread_info) thread_head;
-
-void handle_signal(int signal) {
-    stop = 1;
-    syslog(LOG_INFO, "Caught signal, exiting");
+/*
+ * write_all - Write all bytes of a record to an open file.
+ * fd: file descriptor to write to.
+ * data: first byte of the record.
+ * length: number of bytes to write.
+ * Returns 0 on success or -1 on failure with errno set.
+ *
+ * A successful write can consume fewer bytes than requested, and a signal can
+ * interrupt it. Continue until the entire record has been written or an error
+ * occurs. Callers hold file_mutex for the complete sequence of writes.
+ */
+static int write_all(int fd, const char *data, size_t length) {
+    while (length > 0) {
+        ssize_t written = write(fd, data, length); /* Bytes written by this call, or -1. */
+        if (written < 0 && errno == EINTR) {
+            continue;
+        }
+        if (written <= 0) {
+            if (written == 0) {
+                errno = EIO;
+            }
+            return -1;
+        }
+        data += written;
+        length -= (size_t)written;
+    }
+    return 0;
 }
 
+/*
+ * append_message - Append a complete message and capture the response boundary.
+ * fd: open data file descriptor.
+ * message: newline-terminated message to append.
+ * length: number of message bytes.
+ * file_size: receives the file size after the append.
+ * Returns 0 on success or -1 if the write or file stat fails.
+ *
+ * Append one complete newline-terminated message while excluding other client
+ * and timer writes. Capture the resulting file size under the same lock: this
+ * is the end of the response for this message, even if another thread appends
+ * more data before the response is sent.
+ */
+static int append_message(int fd, const char *message, size_t length, off_t *file_size) {
+    int result; /* Status returned to the caller. */
+    pthread_mutex_lock(&file_mutex);
+    result = write_all(fd, message, length);
+    if (result == -1) {
+        syslog(LOG_ERR, "Failed to write to file: %s", strerror(errno));
+    } else {
+        struct stat st; /* File metadata used to capture the response size. */
+        if (fstat(fd, &st) == -1) {
+            syslog(LOG_ERR, "Failed to stat data file: %s", strerror(errno));
+            result = -1;
+        } else {
+            *file_size = st.st_size;
+        }
+    }
+    pthread_mutex_unlock(&file_mutex);
+    return result;
+}
+
+/*
+ * send_file - Send a bounded snapshot of the data file to one client.
+ * client_fd: connected client socket.
+ * file_fd: data file descriptor to read.
+ * file_size: exclusive end offset of the snapshot.
+ * Returns 0 on success or -1 on a file read or socket send error.
+ *
+ * Send only the file contents included in the size captured at append time.
+ * pread uses an explicit offset, and the mutex need not be held while a slow
+ * client receives its response. Retry interrupted operations and partial sends;
+ * MSG_NOSIGNAL lets a disconnected client produce an error instead of SIGPIPE.
+ */
+static int send_file(int client_fd, int file_fd, off_t file_size) {
+    char buffer[1024]; /* File chunk currently being sent. */
+    off_t offset = 0; /* Offset of the next file chunk to read. */
+    while (offset < file_size) {
+        size_t length = sizeof(buffer); /* Maximum bytes to read in this chunk. */
+        if (file_size - offset < (off_t)length) {
+            length = (size_t)(file_size - offset);
+        }
+        ssize_t bytes_read = pread(file_fd, buffer, length, offset); /* Bytes read, or -1. */
+        if (bytes_read < 0 && errno == EINTR) {
+            continue;
+        }
+        if (bytes_read <= 0) {
+            if (bytes_read == 0) {
+                errno = EIO;
+            }
+            syslog(LOG_ERR, "Failed to read data file: %s", strerror(errno));
+            return -1;
+        }
+        size_t sent = 0; /* Bytes already sent from the current chunk. */
+        while (sent < (size_t)bytes_read) {
+            ssize_t count = send(client_fd, buffer + sent, (size_t)bytes_read - sent,
+                                 MSG_NOSIGNAL); /* Bytes sent by this call, or -1. */
+            if (count < 0 && errno == EINTR) {
+                continue;
+            }
+            if (count <= 0) {
+                if (count == 0) {
+                    errno = EIO;
+                }
+                syslog(LOG_ERR, "Failed to send data to client: %s", strerror(errno));
+                return -1;
+            }
+            sent += (size_t)count;
+        }
+        offset += bytes_read;
+    }
+    return 0;
+}
+
+/*
+ * One entry is allocated for each connection and stays in the list until its
+ * joinable thread has been joined. The address is copied into the entry so it
+ * remains valid when the main thread accepts another connection.
+ */
+typedef struct thread_info {
+    pthread_t thread_id; /* Joinable worker's thread identifier. */
+    int client_fd; /* Client socket, or -1 after the worker closes it. */
+    struct sockaddr_storage client_addr; /* Copy of the connected client's address. */
+    int completed; /* Set by the worker when its socket is closed. */
+    SLIST_ENTRY(thread_info) entries; /* Link to the next client thread entry. */
+} thread_info_t;
+
+SLIST_HEAD(thread_list, thread_info) thread_head; /* Main thread's list of workers. */
+
+/*
+ * handle_signal - Request shutdown when a termination signal arrives.
+ * signal: received signal number; the handler treats SIGINT and SIGTERM alike.
+ * Returns nothing.
+ */
+void handle_signal(int signal) {
+    /* Setting a sig_atomic_t flag is safe in a signal handler. */
+    stop = 1;
+}
+
+/*
+ * handle_client_thread - Process messages for one connected client.
+ * arg: pointer to the client's thread_info entry.
+ * Returns NULL after closing the connection and marking the worker complete.
+ */
 void* handle_client_thread(void* arg) {
-    thread_info_t *thread_info = (thread_info_t*)arg;
-    int client_fd = thread_info->client_fd;
-    char client_ip[INET6_ADDRSTRLEN];
-    struct sockaddr *client_addr = thread_info->client_addr;
-    char buffer[1024];
-    ssize_t bytes_received;
+    thread_info_t *thread_info = (thread_info_t*)arg; /* This worker's list entry. */
+    int client_fd = thread_info->client_fd; /* Socket owned by this worker. */
+    char client_ip[INET6_ADDRSTRLEN]; /* Printable address for logging. */
+    struct sockaddr *client_addr = (struct sockaddr *)&thread_info->client_addr; /* Client address. */
+    char buffer[1024]; /* Most recent chunk received from the socket. */
+    ssize_t bytes_received; /* Bytes received by recv, zero on EOF, or -1 on error. */
+    char *message = NULL; /* Accumulated bytes of the current unfinished message. */
+    size_t message_len = 0; /* Number of bytes currently in message. */
+    int file_fd = -1; /* Open data file descriptor, or -1 before opening. */
 
     // Log client IP address
     memset(client_ip, 0, sizeof(client_ip));    
@@ -56,42 +201,55 @@ void* handle_client_thread(void* arg) {
     } else if (client_addr->sa_family == AF_INET6) {
         inet_ntop(AF_INET6, &((struct sockaddr_in6 *)client_addr)->sin6_addr, client_ip, INET6_ADDRSTRLEN);
     }
-    syslog(LOG_INFO, "Accepted connection from %s handling client in thread %ld", client_ip,thread_info->thread_id);
+    syslog(LOG_INFO, "Accepted connection from %s", client_ip);
 
-    // Open file to store received messages
-    int file_fd = open(FILE_PATH, O_CREAT | O_APPEND | O_RDWR, 0644);
+    // Open file to store received messages.
+    file_fd = open(FILE_PATH, O_CREAT | O_APPEND | O_RDWR, 0644);
     if (file_fd == -1) {
         syslog(LOG_ERR, "Failed to open file: %s", strerror(errno));
-        close(client_fd);
-        pthread_exit(NULL);
+        goto client_cleanup;
     }
 
-    // Receive data from the client
-    while ((bytes_received = recv(client_fd, buffer, sizeof(buffer) - 1, 0)) > 0) {
-        buffer[bytes_received] = '\0'; // Null-terminate the received data
+    /*
+     * TCP is a byte stream: a recv may contain part of a message, several
+     * messages, or a mixture of both. Keep unfinished bytes in this client's
+     * private buffer and append only after the terminating newline arrives.
+     * This prevents another client's message or a timestamp from being written
+     * between fragments of the same message.
+     */
+    while ((bytes_received = recv(client_fd, buffer, sizeof(buffer), 0)) > 0) {
+        size_t offset = 0; /* Next unprocessed byte in the received buffer. */
+        while (offset < (size_t)bytes_received) {
+            /* Process through the next newline, or buffer the remaining bytes. */
+            char *newline = memchr(buffer + offset, '\n', (size_t)bytes_received - offset); /* Record end, if present. */
+            size_t part_len = newline ? (size_t)(newline - (buffer + offset)) + 1
+                                      : (size_t)bytes_received - offset; /* Bytes to append to message. */
+            if (part_len > SIZE_MAX - message_len) {
+                syslog(LOG_ERR, "Client message is too large");
+                goto client_cleanup;
+            }
+            char *expanded = realloc(message, message_len + part_len); /* Resized message buffer. */
+            if (expanded == NULL) {
+                syslog(LOG_ERR, "Failed to allocate client message: %s", strerror(errno));
+                goto client_cleanup;
+            }
+            message = expanded;
+            memcpy(message + message_len, buffer + offset, part_len);
+            message_len += part_len;
+            offset += part_len;
+            if (!newline) {
+                continue;
+            }
+            off_t file_size; /* Snapshot boundary captured after appending the message. */
+            if (append_message(file_fd, message, message_len, &file_size) == -1) {
+                goto client_cleanup;
+            }
+            free(message);
+            message = NULL;
+            message_len = 0;
 
-        // Write data to the file synchronized with mutex
-        pthread_mutex_lock(&file_mutex);
-        if (write(file_fd, buffer, bytes_received) == -1) {
-            syslog(LOG_ERR, "Failed to write to file: %s", strerror(errno));
-            pthread_mutex_unlock(&file_mutex);
-            close(file_fd);
-            close(client_fd);
-            pthread_exit(NULL);
-        }
-        pthread_mutex_unlock(&file_mutex);
-        // Check for newline and send the file content back to the client
-        if (strchr(buffer, '\n')) {
-            lseek(file_fd, 0, SEEK_SET); // Rewind the file
-            char file_buffer[1024];
-            ssize_t bytes_read;
-            while ((bytes_read = read(file_fd, file_buffer, sizeof(file_buffer))) > 0) {
-                if (send(client_fd, file_buffer, bytes_read, 0) == -1) {
-                    syslog(LOG_ERR, "Failed to send data to client: %s", strerror(errno));
-                    close(file_fd);
-                    close(client_fd);
-                    pthread_exit(NULL);
-                }
+            if (send_file(client_fd, file_fd, file_size) == -1) {
+                goto client_cleanup;
             }
         }
     }
@@ -99,62 +257,153 @@ void* handle_client_thread(void* arg) {
     if (bytes_received == -1) {
         syslog(LOG_ERR, "Failed to receive data: %s", strerror(errno));
     }
+    if (message_len > 0) {
+        /* An unfinished record cannot be appended without merging later records. */
+        syslog(LOG_INFO, "Discarding incomplete client message");
+    }
 
     // Log client disconnection
     syslog(LOG_INFO, "Closed connection from %s", client_ip);
 
-    close(file_fd);
+client_cleanup:
+    free(message);
+    if (file_fd != -1) {
+        close(file_fd);
+    }
+    /*
+     * Coordinate close with shutdown in the main thread. Mark the descriptor
+     * invalid before releasing the mutex so shutdown cannot act on a descriptor
+     * number that has since been reused for another connection.
+     */
+    pthread_mutex_lock(&thread_mutex);
     close(client_fd);
-    pthread_exit(NULL);
+    thread_info->client_fd = -1;
+    thread_info->completed = 1;
+    pthread_mutex_unlock(&thread_mutex);
+    return NULL;
 }
 
-void clean_up_threads() {
-    thread_info_t *thread_info;
-    while (!SLIST_EMPTY(&thread_head)) {
-        thread_info = SLIST_FIRST(&thread_head);
-        SLIST_REMOVE_HEAD(&thread_head, entries);
-        pthread_join(thread_info->thread_id, NULL);
-        free(thread_info);
+/*
+ * join_threads - Join workers and remove their entries from the list.
+ * join_all: nonzero to join every worker, zero to join only completed workers.
+ * Returns nothing; join errors are logged.
+ *
+ * During normal operation, join only workers that have marked themselves
+ * complete. During shutdown, join every remaining worker after its socket has
+ * been shut down. Never hold thread_mutex across pthread_join: a worker needs
+ * that mutex to close its socket and mark itself complete.
+ */
+static void join_threads(int join_all) {
+    thread_info_t *thread_info = SLIST_FIRST(&thread_head); /* Current list entry. */
+    while (thread_info) {
+        thread_info_t *next = SLIST_NEXT(thread_info, entries); /* Next entry before removal. */
+        pthread_mutex_lock(&thread_mutex);
+        int completed = thread_info->completed; /* Snapshot of the worker's completion flag. */
+        pthread_mutex_unlock(&thread_mutex);
+        if (join_all || completed) {
+            int rc = pthread_join(thread_info->thread_id, NULL); /* Join result or error code. */
+            if (rc != 0) {
+                syslog(LOG_ERR, "Failed to join client thread: %s", strerror(rc));
+            } else {
+                SLIST_REMOVE(&thread_head, thread_info, thread_info, entries);
+                free(thread_info);
+            }
+        }
+        thread_info = next;
     }
 }
 
-// Function to append a timestamp to the file
-void* timer_thread(void* arg) {
-    struct timespec next_wakeup;
-    clock_gettime(CLOCK_REALTIME, &next_wakeup);
+/*
+ * stop_client_threads - Request shutdown of all active client connections.
+ * Returns nothing; socket shutdown errors are logged.
+ *
+ * shutdown wakes workers blocked in recv or send without closing their
+ * descriptors from another thread. Each worker remains responsible for close;
+ * thread_mutex prevents a concurrent close or descriptor reuse during shutdown.
+ */
+static void stop_client_threads(void) {
+    thread_info_t *thread_info; /* Current worker while traversing the list. */
+    pthread_mutex_lock(&thread_mutex);
+    SLIST_FOREACH(thread_info, &thread_head, entries) {
+        if (thread_info->client_fd != -1 &&
+            shutdown(thread_info->client_fd, SHUT_RDWR) == -1 && errno != ENOTCONN) {
+            syslog(LOG_ERR, "Failed to shut down client socket: %s", strerror(errno));
+        }
+    }
+    pthread_mutex_unlock(&thread_mutex);
+}
 
-    while (!stop) {
-        // Increment the wakeup time by 10 seconds
+/*
+ * timer_thread - Periodically append timestamp records to the data file.
+ * arg: unused thread argument.
+ * Returns NULL when shutdown is requested or the timer encounters an error.
+ *
+ * Write an initial timestamp and then one every ten seconds. Timestamp records
+ * use the same file mutex as client messages. The timed condition wait allows
+ * shutdown to wake the timer immediately instead of waiting for the interval.
+ */
+void* timer_thread(void* arg) {
+    struct timespec next_wakeup; /* Absolute deadline for the next timestamp. */
+    if (clock_gettime(CLOCK_REALTIME, &next_wakeup) == -1) {
+        syslog(LOG_ERR, "Failed to get timer time: %s", strerror(errno));
+        return NULL;
+    }
+
+    for (;;) {
         next_wakeup.tv_sec += 10;
 
-        // Generate the timestamp
-        time_t now = time(NULL);
-        struct tm *time_info = localtime(&now);
-        char timestamp[128];
-        strftime(timestamp, sizeof(timestamp), "timestamp:%a, %d %b %Y %H:%M:%S %z\n", time_info);
+        time_t now = time(NULL); /* Current calendar time for this record. */
+        struct tm time_info; /* Local-time components used to format the record. */
+        char timestamp[128]; /* Formatted timestamp record. */
+        if (localtime_r(&now, &time_info) == NULL ||
+            strftime(timestamp, sizeof(timestamp), "timestamp:%a, %d %b %Y %H:%M:%S %z\n",
+                     &time_info) == 0) {
+            syslog(LOG_ERR, "Failed to format timestamp");
+            return NULL;
+        }
 
-        // Write the timestamp to the file
         pthread_mutex_lock(&file_mutex);
-        int file_fd = open(FILE_PATH, O_CREAT | O_APPEND | O_RDWR, 0644);
+        int file_fd = open(FILE_PATH, O_CREAT | O_APPEND | O_RDWR, 0644); /* Timestamp file descriptor. */
         if (file_fd == -1) {
             syslog(LOG_ERR, "Failed to open file for timestamp: %s", strerror(errno));
-            pthread_mutex_unlock(&file_mutex);
-            continue;
+        } else {
+            if (write_all(file_fd, timestamp, strlen(timestamp)) == -1) {
+                syslog(LOG_ERR, "Failed to write timestamp to file: %s", strerror(errno));
+            }
+            close(file_fd);
         }
-        if (write(file_fd, timestamp, strlen(timestamp)) == -1) {
-            syslog(LOG_ERR, "Failed to write timestamp to file: %s", strerror(errno));
-        }
-        close(file_fd);
         pthread_mutex_unlock(&file_mutex);
 
-        // Sleep until the next wakeup time
-        clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &next_wakeup, NULL);
+        /* Recheck the stop predicate after wakeups, including spurious ones. */
+        pthread_mutex_lock(&timer_mutex);
+        int rc = 0; /* Result of the condition-variable wait. */
+        while (!timer_stopping && rc == 0) {
+            rc = pthread_cond_timedwait(&timer_cond, &timer_mutex, &next_wakeup);
+        }
+        int stopping = timer_stopping; /* Stop predicate copied while holding timer_mutex. */
+        pthread_mutex_unlock(&timer_mutex);
+        if (rc != 0 && rc != ETIMEDOUT) {
+            syslog(LOG_ERR, "Failed to wait for timer: %s", strerror(rc));
+            return NULL;
+        }
+        if (stopping) {
+            break;
+        }
     }
-    pthread_exit(NULL);
+    return NULL;
 }
 
+/*
+ * daemonize - Fork and prepare the child to run independently.
+ * Returns in the child; the parent exits successfully and setup errors exit
+ * with failure.
+ *
+ * In daemon mode, fork after the listening socket is ready and before creating
+ * any threads. The child creates a session and redirects standard streams;
+ * the parent exits and the child continues with the inherited descriptors.
+ */
 void daemonize() {
-    pid_t pid = fork();
+    pid_t pid = fork(); /* Child PID in the parent, zero in the child, or -1 on error. */
 
     if (pid < 0) {
         syslog(LOG_ERR, "Failed to fork process: %s", strerror(errno));
@@ -182,9 +431,16 @@ void daemonize() {
     open("/dev/null", O_WRONLY); // stderr
 }
 
+/*
+ * main - Set up the server, manage client workers, and perform shutdown.
+ * argc: number of command-line arguments.
+ * argv: command-line arguments; -d enables daemon mode.
+ * Returns success after graceful shutdown or a nonzero status on setup or
+ * runtime failure.
+ */
 int main(int argc, char *argv[]) {
-    int daemon_mode = 0;
-    int lock_fd;
+    int daemon_mode = 0; /* Nonzero when -d requests daemon mode. */
+    int lock_fd; /* Descriptor holding the single-instance advisory lock. */
 
     // Open the lock file
     lock_fd = open(LOCK_FILE, O_CREAT | O_RDWR, 0666);
@@ -193,8 +449,12 @@ int main(int argc, char *argv[]) {
         return -1;
     }
 
-    // Try to acquire an exclusive lock with a retry mechanism
-    int wait_time = 0;
+    /*
+     * Keep an exclusive advisory lock for the lifetime of the server. If
+     * another instance is still running or shutting down, retry for a bounded
+     * period rather than starting a second instance immediately.
+     */
+    int wait_time = 0; /* Seconds spent waiting to acquire the lock. */
     while (flock(lock_fd, LOCK_EX | LOCK_NB) == -1) {
         if (errno == EWOULDBLOCK) {
             if (wait_time >= LOCK_WAIT_TIME) {
@@ -224,7 +484,7 @@ int main(int argc, char *argv[]) {
         daemon_mode = 1;
     }
 
-    struct sigaction sa;
+    struct sigaction sa; /* Signal handler and mask installed for SIGINT and SIGTERM. */
     sa.sa_handler = handle_signal;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = 0;
@@ -234,10 +494,9 @@ int main(int argc, char *argv[]) {
         return -1;
     }
 
-    int server_fd, client_fd;
-    struct addrinfo hints, *servinfo;
-    struct sockaddr_storage client_addr;
-    socklen_t client_addr_len = sizeof(client_addr);
+    int server_fd, client_fd; /* Listening socket and most recently accepted socket. */
+    struct addrinfo hints, *servinfo; /* Address lookup criteria and returned address list. */
+    struct sockaddr_storage client_addr; /* Address returned for the accepted client. */
 
     openlog("aesdsocket", LOG_PID, LOG_USER);
 
@@ -247,7 +506,7 @@ int main(int argc, char *argv[]) {
         return -1;
     }
 
-    int opt = 1;
+    int opt = 1; /* Enables SO_REUSEADDR on the listening socket. */
     if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) == -1) {
         syslog(LOG_ERR, "Failed to set socket options: %s", strerror(errno));
         close(server_fd);
@@ -259,7 +518,7 @@ int main(int argc, char *argv[]) {
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags = AI_PASSIVE;
 
-    int status = getaddrinfo(NULL, PORT_STR, &hints, &servinfo);
+    int status = getaddrinfo(NULL, PORT_STR, &hints, &servinfo); /* Address lookup result. */
     if (status != 0) {
         syslog(LOG_ERR, "getaddrinfo: %s", gai_strerror(status));
         close(server_fd);
@@ -279,6 +538,16 @@ int main(int argc, char *argv[]) {
         close(server_fd);
         return -1;
     }
+    /*
+     * Readiness can change between pselect and accept. A nonblocking listener
+     * prevents accept from indefinitely delaying signal handling in that case.
+     */
+    int flags = fcntl(server_fd, F_GETFL); /* Existing listener file status flags. */
+    if (flags == -1 || fcntl(server_fd, F_SETFL, flags | O_NONBLOCK) == -1) {
+        syslog(LOG_ERR, "Failed to set server socket nonblocking: %s", strerror(errno));
+        close(server_fd);
+        return -1;
+    }
 
     syslog(LOG_INFO, "Server listening on port %d", PORT);
 
@@ -287,55 +556,121 @@ int main(int argc, char *argv[]) {
         daemonize();
     }
 
-    // Start the timer thread (AFTER daemonizing)
-    pthread_t timer_tid;
-    if (pthread_create(&timer_tid, NULL, timer_thread, NULL) != 0) {
-        syslog(LOG_ERR, "Failed to create timer thread");
+    if (server_fd >= FD_SETSIZE) {
+        syslog(LOG_ERR, "Server socket exceeds pselect descriptor limit");
         close(server_fd);
+        close(lock_fd);
         return -1;
     }
 
+    /*
+     * Block termination signals before creating any threads so all workers
+     * inherit the blocked mask. pselect temporarily unblocks those signals only
+     * in the main thread, atomically with waiting for connections. The handler
+     * then sets stop and interrupts the wait without doing unsafe cleanup work.
+     */
+    /* Termination signals to block, the previous mask, and the mask for pselect. */
+    sigset_t blocked_signals, previous_mask, wait_mask;
+    sigemptyset(&blocked_signals);
+    sigaddset(&blocked_signals, SIGINT);
+    sigaddset(&blocked_signals, SIGTERM);
+    int rc = pthread_sigmask(SIG_BLOCK, &blocked_signals, &previous_mask); /* pthread result code. */
+    if (rc != 0) {
+        syslog(LOG_ERR, "Failed to block signals: %s", strerror(rc));
+        close(server_fd);
+        close(lock_fd);
+        return -1;
+    }
+    wait_mask = previous_mask;
+    sigdelset(&wait_mask, SIGINT);
+    sigdelset(&wait_mask, SIGTERM);
+
+    pthread_t timer_tid; /* Joinable timestamp thread identifier. */
+    rc = pthread_create(&timer_tid, NULL, timer_thread, NULL);
+    if (rc != 0) {
+        syslog(LOG_ERR, "Failed to create timer thread: %s", strerror(rc));
+        close(server_fd);
+        close(lock_fd);
+        return -1;
+    }
+
+    int exit_status = EXIT_SUCCESS; /* Process status returned after cleanup. */
     while (!stop) {
+        /*
+         * Reap finished workers even when no new clients arrive. The one-second
+         * timeout makes the loop periodically revisit the completion flags.
+         */
+        join_threads(0);
+        fd_set read_fds; /* Listening socket set monitored by pselect. */
+        FD_ZERO(&read_fds);
+        FD_SET(server_fd, &read_fds);
+        struct timespec timeout = { .tv_sec = 1, .tv_nsec = 0 }; /* Worker-reaping interval. */
+        int ready = pselect(server_fd + 1, &read_fds, NULL, NULL, &timeout, &wait_mask); /* Ready count or -1. */
+        if (ready == -1) {
+            if (errno == EINTR) {
+                continue;
+            }
+            syslog(LOG_ERR, "Failed to wait for connections: %s", strerror(errno));
+            exit_status = EXIT_FAILURE;
+            break;
+        }
+        if (stop || ready == 0) {
+            continue;
+        }
+
+        socklen_t client_addr_len = sizeof(client_addr); /* Address buffer size and returned length. */
         client_fd = accept(server_fd, (struct sockaddr *)&client_addr, &client_addr_len);
         if (client_fd == -1) {
-            if (errno == EINTR) break; // Exit loop if interrupted by a signal
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             syslog(LOG_ERR, "Failed to accept connection: %s", strerror(errno));
             continue;
         }
 
-        // Create a new thread for the client
-        thread_info_t *thread_info = malloc(sizeof(thread_info_t));
+        /*
+         * Each accepted connection gets its own joinable worker and list
+         * entry. Once pthread_create succeeds, only that worker closes the
+         * client descriptor; the main thread eventually joins and frees it.
+         */
+        thread_info_t *thread_info = malloc(sizeof(thread_info_t)); /* New client's list entry. */
         if (!thread_info) {
             syslog(LOG_ERR, "Failed to allocate memory for thread info");
             close(client_fd);
             continue;
         }
         thread_info->client_fd = client_fd;
-        thread_info->client_addr = (struct sockaddr *)&client_addr;
-    
-        if (pthread_create(&thread_info->thread_id, NULL, handle_client_thread, thread_info) != 0) {
-            syslog(LOG_ERR, "Failed to create thread");
+        thread_info->client_addr = client_addr;
+        thread_info->completed = 0;
+
+        rc = pthread_create(&thread_info->thread_id, NULL, handle_client_thread, thread_info);
+        if (rc != 0) {
+            syslog(LOG_ERR, "Failed to create thread: %s", strerror(rc));
             close(client_fd);
             free(thread_info);
             continue;
         }
-    
+
         SLIST_INSERT_HEAD(&thread_head, thread_info, entries);
     }
 
-    // Cleanup and shutdown
+    /*
+     * Stop accepting clients first, then request all workers to stop and wake
+     * the timer. Join every thread before removing the shared data file so no
+     * worker can still access it during cleanup.
+     */
     syslog(LOG_INFO, "Shutting down server...");
-    syslog(LOG_INFO, "Threads cleanup ... started");
-    clean_up_threads();
-    syslog(LOG_INFO, "Threads cleanup ... done");
-
-    // Wait for the timer thread to finish
-    syslog(LOG_INFO, "Timer thread stop ...");
-    pthread_join(timer_tid, NULL);
-    syslog(LOG_INFO, "Timer thread stop ... done");
-
     if (close(server_fd) == -1) {
         syslog(LOG_ERR, "Failed to close server socket: %s", strerror(errno));
+    }
+    stop_client_threads();
+    pthread_mutex_lock(&timer_mutex);
+    timer_stopping = 1;
+    pthread_cond_signal(&timer_cond);
+    pthread_mutex_unlock(&timer_mutex);
+    join_threads(1);
+    rc = pthread_join(timer_tid, NULL);
+    if (rc != 0) {
+        syslog(LOG_ERR, "Failed to join timer thread: %s", strerror(rc));
+        exit_status = EXIT_FAILURE;
     }
     if (unlink(FILE_PATH) == -1) {
         syslog(LOG_ERR, "Failed to delete file: %s", strerror(errno));
@@ -348,12 +683,5 @@ int main(int argc, char *argv[]) {
     }
     syslog(LOG_INFO, "Server shutdown complete");
     closelog();
-    // Exit the program
-    if (daemon_mode) {
-        syslog(LOG_INFO, "Daemon mode: exiting");
-        exit(EXIT_SUCCESS);
-    }
-    // If not in daemon mode, return to the caller
-    syslog(LOG_INFO, "Exiting");
-    return 0;
+    return exit_status;
 }

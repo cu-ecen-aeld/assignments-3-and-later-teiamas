@@ -26,3 +26,9 @@ to synchronize after cloning and before starting each assignment, as discussed i
 As a part of the assignment instructions, you will setup your assignment repo to perform automated testing using github actions.  See [this page](https://github.com/cu-ecen-aeld/aesd-assignments/wiki/Setting-up-Github-Actions) for details.
 
 Note that the unit tests will fail on this repository, since assignments are not yet implemented.  That's your job :) 
+
+To test the server's concurrent connections and signal shutdown on Linux, run
+`make -C server test`. This test requires GCC and Perl and uses a temporary
+port and data files.
+The server stores client messages after their terminating newline; an incomplete
+message is discarded if its connection closes.

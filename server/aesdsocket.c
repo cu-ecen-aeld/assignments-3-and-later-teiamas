@@ -20,7 +20,7 @@
 
 #define PORT 9000
 #define PORT_STR "9000"
-#define BACKLOG 5
+#define BACKLOG 5 /* max number of contemporary connections */ 
 #define FILE_PATH "/var/tmp/aesdsocketdata"
 #define LOCK_FILE "/tmp/aesdsocket.lock"
 #define LOCK_WAIT_TIME 15 // Maximum wait time in seconds
@@ -216,12 +216,14 @@ void* handle_client_thread(void* arg) {
      * private buffer and append only after the terminating newline arrives.
      * This prevents another client's message or a timestamp from being written
      * between fragments of the same message.
+     *
+     * recv is a blocking function if no message arrives the thread sleeps until data is available.
      */
     while ((bytes_received = recv(client_fd, buffer, sizeof(buffer), 0)) > 0) {
         size_t offset = 0; /* Next unprocessed byte in the received buffer. */
         while (offset < (size_t)bytes_received) {
             /* Process through the next newline, or buffer the remaining bytes. */
-            char *newline = memchr(buffer + offset, '\n', (size_t)bytes_received - offset); /* Record end, if present. */
+            char *newline = memchr(buffer + offset, '\n', (size_t)bytes_received - offset); /* Record end ('\n'), if present. */
             size_t part_len = newline ? (size_t)(newline - (buffer + offset)) + 1
                                       : (size_t)bytes_received - offset; /* Bytes to append to message. */
             if (part_len > SIZE_MAX - message_len) {
@@ -305,6 +307,7 @@ static void join_threads(int join_all) {
             if (rc != 0) {
                 syslog(LOG_ERR, "Failed to join client thread: %s", strerror(rc));
             } else {
+                /* Successfully joined the worker thread; remove it from the list and free its memory. */
                 SLIST_REMOVE(&thread_head, thread_info, thread_info, entries);
                 free(thread_info);
             }
@@ -320,6 +323,9 @@ static void join_threads(int join_all) {
  * shutdown wakes workers blocked in recv or send without closing their
  * descriptors from another thread. Each worker remains responsible for close;
  * thread_mutex prevents a concurrent close or descriptor reuse during shutdown.
+ * 
+ * shutdown is a socket API call that disables both sending and receiving on 
+ * a socket connection.
  */
 static void stop_client_threads(void) {
     thread_info_t *thread_info; /* Current worker while traversing the list. */
@@ -356,7 +362,14 @@ void* timer_thread(void* arg) {
 
         /* Recheck the stop predicate after wakeups, including spurious ones. */
         pthread_mutex_lock(&timer_mutex);
-        int rc = 0; /* Result of the condition-variable wait. */
+        int rc = 0; /* Result of the condition-variable wait. rc == 0 — 
+                       the last condition variable wait succeeded without timing out*/
+        /*  ts  rc 
+             0   0   no request from main thread, timer not elapsed => spurious wakeup => stay in loop
+             0   1   no request from main thread, timer elapsed => exit loop to write timestamp
+             1   0   request from main thread, timer not elapsed => exit loop to stop
+             1   1   request from main thread, timer elapsed => exit loop to stop
+        */           
         while (!timer_stopping && rc == 0) {
             rc = pthread_cond_timedwait(&timer_cond, &timer_mutex, &next_wakeup);
         }
@@ -396,7 +409,7 @@ void* timer_thread(void* arg) {
     return NULL;
 }
 
-/*
+/* ======================================================================================
  * daemonize - Fork and prepare the child to run independently.
  * Returns in the child; the parent exits successfully and setup errors exit
  * with failure.
@@ -404,9 +417,9 @@ void* timer_thread(void* arg) {
  * In daemon mode, fork after the listening socket is ready and before creating
  * any threads. The child creates a session and redirects standard streams;
  * the parent exits and the child continues with the inherited descriptors.
- */
+   -------------------------------------------------------------------------------------- */
 void daemonize() {
-    pid_t pid = fork(); /* Child PID in the parent, zero in the child, or -1 on error. */
+    pid_t pid = fork(); /* Child PID > 0 in the parent, zero in the child, or -1 on error. */
 
     if (pid < 0) {
         syslog(LOG_ERR, "Failed to fork process: %s", strerror(errno));
@@ -434,20 +447,181 @@ void daemonize() {
     open("/dev/null", O_WRONLY); // stderr
 }
 
-/*
- * main - Set up the server, manage client workers, and perform shutdown.
- * argc: number of command-line arguments.
- * argv: command-line arguments; -d enables daemon mode.
- * Returns success after graceful shutdown or a nonzero status on setup or
- * runtime failure.
+/* ==========================================================================
+ * setup_signal_handlers - Register SIGINT and SIGTERM handlers.
+ * Sets up the signal action for graceful shutdown on SIGINT and SIGTERM.
+ * Returns 0 on success or -1 on failure.
+ * --------------------------------------------------------------------------
  */
-int main(int argc, char *argv[]) {
-    int daemon_mode = 0; /* Nonzero when -d requests daemon mode. */
-    int lock_fd; /* Descriptor holding the single-instance advisory lock. */
+static int setup_signal_handlers(void) {
+    struct sigaction sa;
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
 
+    if (sigaction(SIGINT, &sa, NULL) == -1 || sigaction(SIGTERM, &sa, NULL) == -1) {
+        syslog(LOG_ERR, "Failed to set up signal handlers: %s", strerror(errno));
+        return -1;
+    }
+
+    return 0;
+}
+
+/* ==========================================================================
+ * setup_server_socket - Create, configure, and prepare a listening socket.
+ * Creates a TCP listening socket, enables SO_REUSEADDR, binds to the port
+ * specified by PORT_STR, listens with the specified backlog, and sets the
+ * socket to nonblocking mode to prevent indefinite delays in signal handling.
+ * server_fd: pointer to receive the listening socket descriptor.
+ * Returns 0 on success or -1 on failure (socket already closed).
+ * --------------------------------------------------------------------------*/
+static int setup_server_socket(int *server_fd) {
+    /* Create a TCP socket for listening */
+    *server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (*server_fd == -1) {
+        syslog(LOG_ERR, "Failed to create socket: %s", strerror(errno));
+        return -1;
+    }
+
+    /* SO_REUSEADDR is useful for debug test purposes, to reuse quickly the port
+       that is otherwise kept reserved by OS for TIME_WAIT seconds */
+    int opt = 1;
+    if (setsockopt(*server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) == -1) {
+        syslog(LOG_ERR, "Failed to set socket options: %s", strerror(errno));
+        close(*server_fd);
+        return -1;
+    }
+
+    /* Look up address information for binding */
+    struct addrinfo hints, *servinfo; /* hints for address lookup; servinfo points to linked list of results from getaddrinfo(). */
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC; // Allow IPv4 or IPv6
+    hints.ai_socktype = SOCK_STREAM; // TCP socket (not UDP) we are buildiong a server that accepts connections
+    hints.ai_flags = AI_PASSIVE; // use the address I will pass for binding (server mode), not connecting
+    /* perform a DNS lookup (address resolution) retrieve socket address information to be use for binding or 
+       connecting. 
+       The NULL hostname means we want to bind to all available interfaces, and 
+       PORT_STR is the port number we want to use. 
+       The hints structure specifies the desired socket type and address family, and servinfo will point to a 
+       linked list of results that can be used for  bind() or connect() */
+    int status = getaddrinfo(NULL, PORT_STR, &hints, &servinfo);
+    if (status != 0) {
+        syslog(LOG_ERR, "getaddrinfo: %s", gai_strerror(status));
+        close(*server_fd);
+        return -1;
+    }
+
+    /* Bind socket to the port */
+    if (bind(*server_fd, servinfo->ai_addr, servinfo->ai_addrlen) == -1) {
+        syslog(LOG_ERR, "Failed to bind socket: %s", strerror(errno));
+        freeaddrinfo(servinfo);
+        close(*server_fd);
+        return -1;
+    }
+    freeaddrinfo(servinfo);
+
+    /* Start listening for incoming connections. */
+    if (listen(*server_fd, BACKLOG) == -1) {
+        syslog(LOG_ERR, "Failed to listen on socket: %s", strerror(errno));
+        close(*server_fd);
+        return -1;
+    }
+
+    /* Set nonblocking mode: readiness can change between pselect and accept,
+       so a nonblocking listener prevents accept from indefinitely delaying
+       signal handling in that window */
+    int flags = fcntl(*server_fd, F_GETFL);
+    if (flags == -1 || fcntl(*server_fd, F_SETFL, flags | O_NONBLOCK) == -1) {
+        syslog(LOG_ERR, "Failed to set server socket nonblocking: %s", strerror(errno));
+        close(*server_fd);
+        return -1;
+    }
+
+    syslog(LOG_INFO, "Server listening on port %d", PORT);
+    return 0;
+}
+
+/* ==========================================================================
+ * setup_signal_masks - Prepare signal masks for safe signal handling.
+ * Blocks SIGINT and SIGTERM in all threads and computes the mask for pselect
+ * to temporarily unblock those signals during wait.
+ * wait_mask: receives the mask for pselect to unblock signals during wait.
+ * Returns 0 on success or -1 on failure.
+ * --------------------------------------------------------------------------*/
+static int setup_signal_masks(sigset_t *wait_mask) {
+    sigset_t blocked_signals, previous_mask;
+    
+    sigemptyset(&blocked_signals);
+    sigaddset(&blocked_signals, SIGINT);
+    sigaddset(&blocked_signals, SIGTERM);
+
+    int rc = pthread_sigmask(SIG_BLOCK, &blocked_signals, &previous_mask);
+    if (rc != 0) {
+        syslog(LOG_ERR, "Failed to block signals: %s", strerror(rc));
+        return -1;
+    }
+
+    *wait_mask = previous_mask;
+    sigdelset(wait_mask, SIGINT);
+    sigdelset(wait_mask, SIGTERM);
+
+    return 0;
+}
+
+/* ==========================================================================
+ * create_timer_thread - Create and start the timer thread with monotonic clock.
+ * Initializes condition variable attributes to use CLOCK_MONOTONIC (immune to
+ * system time adjustments), creates the timer condition variable, and spawns
+ * the timer thread for periodic timestamp writes.
+ * timer_tid: receives the thread ID of the created timer thread.
+ * Returns 0 on success or -1 on failure (resources already cleaned up).
+ * --------------------------------------------------------------------------*/
+static int create_timer_thread(pthread_t *timer_tid) {
+    pthread_condattr_t timer_attr;
+    int rc = pthread_condattr_init(&timer_attr);
+    if (rc != 0) {
+        syslog(LOG_ERR, "Failed to initialize timer attributes: %s", strerror(rc));
+        return -1;
+    }
+
+    rc = pthread_condattr_setclock(&timer_attr, CLOCK_MONOTONIC);
+    if (rc == 0) {
+        rc = pthread_cond_init(&timer_cond, &timer_attr);
+    }
+
+    int attr_rc = pthread_condattr_destroy(&timer_attr);
+    if (attr_rc != 0) {
+        syslog(LOG_ERR, "Failed to destroy timer attributes: %s", strerror(attr_rc));
+    }
+
+    if (rc != 0) {
+        syslog(LOG_ERR, "Failed to initialize timer condition: %s", strerror(rc));
+        return -1;
+    }
+
+    rc = pthread_create(timer_tid, NULL, timer_thread, NULL);
+    if (rc != 0) {
+        syslog(LOG_ERR, "Failed to create timer thread: %s", strerror(rc));
+        pthread_cond_destroy(&timer_cond);
+        return -1;
+    }
+
+    return 0;
+}
+
+/* ==========================================================================
+ * Opens LOCK_FILE and takes an exclusive advisory lock on it, retrying every
+ * LOCK_RETRY_INTERVAL seconds until LOCK_WAIT_TIME expires, then records the
+ * PID in it.
+ * lock_fd: receives the lock file descriptor, which the caller must keep open
+ * for the lifetime of the server.
+ * Returns 0 on success or -1 on failure (descriptor already closed).
+ * --------------------------------------------------------------------------
+ */
+static int get_single_instance_lock(int *lock_fd) {
     // Open the lock file
-    lock_fd = open(LOCK_FILE, O_CREAT | O_RDWR, 0666);
-    if (lock_fd == -1) {
+    *lock_fd = open(LOCK_FILE, O_CREAT | O_RDWR, 0666);
+    if (*lock_fd == -1) {
         syslog(LOG_ERR, "Failed to open lock file: %s", strerror(errno));
         return -1;
     }
@@ -458,27 +632,53 @@ int main(int argc, char *argv[]) {
      * period rather than starting a second instance immediately.
      */
     int wait_time = 0; /* Seconds spent waiting to acquire the lock. */
-    while (flock(lock_fd, LOCK_EX | LOCK_NB) == -1) {
+    while (flock(*lock_fd, LOCK_EX | LOCK_NB) == -1) {
         if (errno == EWOULDBLOCK) {
             if (wait_time >= LOCK_WAIT_TIME) {
                 syslog(LOG_ERR, "Another instance of aesdsocket is still running or shutting down after %d seconds", LOCK_WAIT_TIME);
-                close(lock_fd);
+                close(*lock_fd);
                 return -1;
             }
-            syslog(LOG_INFO, "Another instance is running, waiting for lock... (%d/%d seconds)", wait_time, LOCK_WAIT_TIME);
+            syslog(LOG_INFO, "Another instance is running, waiting for lock... (%d/%d seconds)", wait_time, LOCK_RETRY_INTERVAL);
             sleep(LOCK_RETRY_INTERVAL);
             wait_time += LOCK_RETRY_INTERVAL;
         } else {
             syslog(LOG_ERR, "Failed to acquire lock: %s", strerror(errno));
-            close(lock_fd);
+            close(*lock_fd);
             return -1;
         }
     }
 
     // Write the PID to the lock file
-    if (ftruncate(lock_fd, 0) == -1 || dprintf(lock_fd, "%d\n", getpid()) < 0) {
+    if (ftruncate(*lock_fd, 0) == -1 || dprintf(*lock_fd, "%d\n", getpid()) < 0) {
         syslog(LOG_ERR, "Failed to write PID to lock file: %s", strerror(errno));
-        close(lock_fd);
+        close(*lock_fd);
+        return -1;
+    }
+
+    return 0;
+}
+
+/* ==========================================================================
+ * Main program entry point
+ * ==========================================================================
+ * main - Set up the server, manage client workers, and perform shutdown.
+ * argc: number of command-line arguments.
+ * argv: command-line arguments; -d enables daemon mode.
+ * Returns success after graceful shutdown or a nonzero status on setup or
+ * runtime failure.
+ * --------------------------------------------------------------------------
+ */
+int main(int argc, char *argv[]) {
+    int daemon_mode = 0; /* Nonzero when -d requests daemon mode. */
+    /* we want only one instance of aesdsocket run at a time and to accomplish this we try lock
+    the LOCK_FILE declared above if we succeed we are only us running otherwiawe there is another 
+    instance. If there is another istance we retry every LOCK_RETRY_INTERVAL untill we either get the lock ot
+    LOCK_RETRY_INTERVAL expires */
+    int lock_fd; /* Descriptor holding the single-instance advisory lock. */
+
+    /* ensure only this istance of aesdsocket is running */
+    if (get_single_instance_lock(&lock_fd) == -1) {
         return -1;
     }
 
@@ -487,72 +687,20 @@ int main(int argc, char *argv[]) {
         daemon_mode = 1;
     }
 
-    struct sigaction sa; /* Signal handler and mask installed for SIGINT and SIGTERM. */
-    sa.sa_handler = handle_signal;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
-
-    if (sigaction(SIGINT, &sa, NULL) == -1 || sigaction(SIGTERM, &sa, NULL) == -1) {
-        syslog(LOG_ERR, "Failed to set up signal handlers: %s", strerror(errno));
+    // associate the shutdown signals to the handle_signal function to handle them
+    if (setup_signal_handlers() == -1) {
         return -1;
     }
 
+
     int server_fd, client_fd; /* Listening socket and most recently accepted socket. */
-    struct addrinfo hints, *servinfo; /* Address lookup criteria and returned address list. */
     struct sockaddr_storage client_addr; /* Address returned for the accepted client. */
 
     openlog("aesdsocket", LOG_PID, LOG_USER);
 
-    server_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (server_fd == -1) {
-        syslog(LOG_ERR, "Failed to create socket: %s", strerror(errno));
+    if (setup_server_socket(&server_fd) == -1) {
         return -1;
     }
-
-    int opt = 1; /* Enables SO_REUSEADDR on the listening socket. */
-    if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) == -1) {
-        syslog(LOG_ERR, "Failed to set socket options: %s", strerror(errno));
-        close(server_fd);
-        return -1;
-    }
-
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags = AI_PASSIVE;
-
-    int status = getaddrinfo(NULL, PORT_STR, &hints, &servinfo); /* Address lookup result. */
-    if (status != 0) {
-        syslog(LOG_ERR, "getaddrinfo: %s", gai_strerror(status));
-        close(server_fd);
-        return -1;
-    }
-
-    if (bind(server_fd, servinfo->ai_addr, servinfo->ai_addrlen) == -1) {
-        syslog(LOG_ERR, "Failed to bind socket: %s", strerror(errno));
-        freeaddrinfo(servinfo);
-        close(server_fd);
-        return -1;
-    }
-    freeaddrinfo(servinfo);
-
-    if (listen(server_fd, BACKLOG) == -1) {
-        syslog(LOG_ERR, "Failed to listen on socket: %s", strerror(errno));
-        close(server_fd);
-        return -1;
-    }
-    /*
-     * Readiness can change between pselect and accept. A nonblocking listener
-     * prevents accept from indefinitely delaying signal handling in that case.
-     */
-    int flags = fcntl(server_fd, F_GETFL); /* Existing listener file status flags. */
-    if (flags == -1 || fcntl(server_fd, F_SETFL, flags | O_NONBLOCK) == -1) {
-        syslog(LOG_ERR, "Failed to set server socket nonblocking: %s", strerror(errno));
-        close(server_fd);
-        return -1;
-    }
-
-    syslog(LOG_INFO, "Server listening on port %d", PORT);
 
     // Daemonize if -d argument is provided
     if (daemon_mode) {
@@ -572,54 +720,21 @@ int main(int argc, char *argv[]) {
      * in the main thread, atomically with waiting for connections. The handler
      * then sets stop and interrupts the wait without doing unsafe cleanup work.
      */
-    /* Termination signals to block, the previous mask, and the mask for pselect. */
-    sigset_t blocked_signals, previous_mask, wait_mask;
-    sigemptyset(&blocked_signals);
-    sigaddset(&blocked_signals, SIGINT);
-    sigaddset(&blocked_signals, SIGTERM);
-    int rc = pthread_sigmask(SIG_BLOCK, &blocked_signals, &previous_mask); /* pthread result code. */
-    if (rc != 0) {
-        syslog(LOG_ERR, "Failed to block signals: %s", strerror(rc));
-        close(server_fd);
-        close(lock_fd);
-        return -1;
-    }
-    wait_mask = previous_mask;
-    sigdelset(&wait_mask, SIGINT);
-    sigdelset(&wait_mask, SIGTERM);
-
-    pthread_condattr_t timer_attr; /* Clock configuration for the timer condition. */
-    rc = pthread_condattr_init(&timer_attr);
-    if (rc != 0) {
-        syslog(LOG_ERR, "Failed to initialize timer attributes: %s", strerror(rc));
-        close(server_fd);
-        close(lock_fd);
-        return -1;
-    }
-    rc = pthread_condattr_setclock(&timer_attr, CLOCK_MONOTONIC);
-    if (rc == 0) {
-        rc = pthread_cond_init(&timer_cond, &timer_attr);
-    }
-    int attr_rc = pthread_condattr_destroy(&timer_attr); /* Attribute cleanup result. */
-    if (attr_rc != 0) {
-        syslog(LOG_ERR, "Failed to destroy timer attributes: %s", strerror(attr_rc));
-    }
-    if (rc != 0) {
-        syslog(LOG_ERR, "Failed to initialize timer condition: %s", strerror(rc));
+    int rc; /* Result code from various system calls. */
+    sigset_t wait_mask; /* Mask used by pselect to temporarily unblock termination signals during its wait. */
+    if (setup_signal_masks(&wait_mask) == -1) {
         close(server_fd);
         close(lock_fd);
         return -1;
     }
 
-    pthread_t timer_tid; /* Joinable timestamp thread identifier. */
-    rc = pthread_create(&timer_tid, NULL, timer_thread, NULL);
-    if (rc != 0) {
-        syslog(LOG_ERR, "Failed to create timer thread: %s", strerror(rc));
-        pthread_cond_destroy(&timer_cond);
+    pthread_t timer_tid;
+    if (create_timer_thread(&timer_tid) == -1) {
         close(server_fd);
         close(lock_fd);
         return -1;
     }
+
 
     int exit_status = EXIT_SUCCESS; /* Process status returned after cleanup. */
     while (!stop) {
@@ -627,11 +742,13 @@ int main(int argc, char *argv[]) {
          * Reap finished workers even when no new clients arrive. The one-second
          * timeout makes the loop periodically revisit the completion flags.
          */
-        join_threads(0);
-        fd_set read_fds; /* Listening socket set monitored by pselect. */
-        FD_ZERO(&read_fds);
-        FD_SET(server_fd, &read_fds);
+        join_threads(0); /* joins and removes completed worker threads from the list */
+        fd_set read_fds;               // Listening socket set monitored by pselect. */
+        FD_ZERO(&read_fds);            // Clear all bits in the set
+        FD_SET(server_fd, &read_fds);  // Add server_fd to the set
         struct timespec timeout = { .tv_sec = 1, .tv_nsec = 0 }; /* Worker-reaping interval. */
+        /* check which sockets (files) are ready to be read (read_fds mask), and then wait for max timeout for 
+           either a new socket to become ready or a termination signal */
         int ready = pselect(server_fd + 1, &read_fds, NULL, NULL, &timeout, &wait_mask); /* Ready count or -1. */
         if (ready == -1) {
             if (errno == EINTR) {
@@ -646,6 +763,11 @@ int main(int argc, char *argv[]) {
         }
 
         socklen_t client_addr_len = sizeof(client_addr); /* Address buffer size and returned length. */
+        /*The server is waiting to accept a connection. When a client connects, accept() creates a new socket (client_fd) 
+        specifically for that client, extracts the client's address info into client_addr, and you can now use client_fd 
+        to send/receive data with that client.
+        The key point: server_fd keeps listening for new connections, while client_fd handles communication with this one
+         client.*/
         client_fd = accept(server_fd, (struct sockaddr *)&client_addr, &client_addr_len);
         if (client_fd == -1) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
@@ -667,7 +789,7 @@ int main(int argc, char *argv[]) {
         thread_info->client_fd = client_fd;
         thread_info->client_addr = client_addr;
         thread_info->completed = 0;
-
+        /* create and start the thread to handle the new connection */
         rc = pthread_create(&thread_info->thread_id, NULL, handle_client_thread, thread_info);
         if (rc != 0) {
             syslog(LOG_ERR, "Failed to create thread: %s", strerror(rc));
@@ -675,9 +797,9 @@ int main(int argc, char *argv[]) {
             free(thread_info);
             continue;
         }
-
+        /* insert it in the created threads list */
         SLIST_INSERT_HEAD(&thread_head, thread_info, entries);
-    }
+    }/* end of main accept loop */
 
     /*
      * Stop accepting clients first, then request all workers to stop and wake
@@ -690,11 +812,11 @@ int main(int argc, char *argv[]) {
     }
     stop_client_threads();
     pthread_mutex_lock(&timer_mutex);
-    timer_stopping = 1;
-    pthread_cond_signal(&timer_cond);
+    timer_stopping = 1; //set the flag indicating shutdown to the timer
+    pthread_cond_signal(&timer_cond); // wakes up the timer handler
     pthread_mutex_unlock(&timer_mutex);
-    join_threads(1);
-    rc = pthread_join(timer_tid, NULL);
+    join_threads(1); // loop in the threads list and join all the threads (client handlers)
+    rc = pthread_join(timer_tid, NULL); // directly join the timer thread
     if (rc != 0) {
         syslog(LOG_ERR, "Failed to join timer thread: %s", strerror(rc));
         exit_status = EXIT_FAILURE;

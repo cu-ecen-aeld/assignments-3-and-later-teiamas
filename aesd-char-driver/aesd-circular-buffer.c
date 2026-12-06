@@ -32,6 +32,40 @@ struct aesd_buffer_entry *aesd_circular_buffer_find_entry_offset_for_fpos(struct
     /**
     * TODO: implement per description
     */
+    if (!buffer ||
+        buffer->in_offs >= AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED ||
+        buffer->out_offs >= AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED ||
+        (buffer->full && buffer->in_offs != buffer->out_offs)) {
+        return NULL;
+    }
+    //  Search through the circular buffer for the entry containing the character offset
+    size_t current_offset = 0;
+    // loop over the entries in the circular buffer starting from out_offs and check if the char_offset falls within the current entry's range
+    for (size_t i = 0; i < AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED; i++) {
+        struct aesd_buffer_entry *entry = &buffer->entry[(buffer->out_offs + i) % AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED];
+        if (entry->size == 0) {
+            // If the entry size is 0, it means we have reached the end of valid entries, so we should stop searching
+            // and exit the loop
+            break;
+        }
+        if (!entry->buffptr) {
+            return NULL;
+        }
+        if (char_offset >= current_offset &&
+            char_offset - current_offset < entry->size) {
+            if (entry_offset_byte_rtn) {
+                // calculate the byte offset zero based within the entry corresponding to the character offset
+                *entry_offset_byte_rtn = char_offset - current_offset;
+            }
+            // successfully found the entry containing the character offset
+            return entry;
+        }
+        if (entry->size > (size_t)-1 - current_offset) {
+            return NULL;
+        }
+        current_offset += entry->size;
+    }
+    //failed to find an entry containing the character offset
     return NULL;
 }
 
@@ -47,6 +81,22 @@ void aesd_circular_buffer_add_entry(struct aesd_circular_buffer *buffer, const s
     /**
     * TODO: implement per description
     */
+    if (!buffer || !add_entry || !add_entry->buffptr || add_entry->size == 0 ||
+        buffer->in_offs >= AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED ||
+        buffer->out_offs >= AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED ||
+        (buffer->full && buffer->in_offs != buffer->out_offs)) {
+        return;
+    }
+    // Add the entry to the buffer at the current in_offs location
+    buffer->entry[buffer->in_offs] = *add_entry;
+    // If the buffer was not full and in_offs wrapped around to out_offs, it means the buffer is now full
+    buffer->in_offs = (buffer->in_offs + 1) % AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED;
+    // If the buffer was full, advance out_offs to the new start location
+    if (buffer->full) {
+        buffer->out_offs = (buffer->out_offs + 1) % AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED;
+    }
+    // Update the full flag
+    buffer->full = (buffer->in_offs == buffer->out_offs);
 }
 
 /**
@@ -54,5 +104,8 @@ void aesd_circular_buffer_add_entry(struct aesd_circular_buffer *buffer, const s
 */
 void aesd_circular_buffer_init(struct aesd_circular_buffer *buffer)
 {
+    if (!buffer) {
+        return;
+    }
     memset(buffer,0,sizeof(struct aesd_circular_buffer));
 }
